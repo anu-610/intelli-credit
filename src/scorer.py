@@ -184,30 +184,33 @@ def get_credit_grade(score: int) -> str:
 
 def get_recommendation(score: int, red_flags: list, financials: dict) -> dict:
 
-    # Hard reject ONLY for active serious investigations
     hard_reject_keywords = [
         "wilful defaulter", "money laundering",
-        "ED raid", "CBI investigation", "arrested", "SFIO"
+        "ed raid", "cbi investigation", "arrested", "sfio", "fraud"
     ]
-
-    # Softer keywords — warn but don't auto reject
-    warn_keywords = ["fraud", "NCLT", "insolvency", "NPA"]
 
     for flag in red_flags:
         kw = flag["keyword"].lower()
         title = flag.get("title", "").lower()
+        excerpt = flag.get("excerpt", "").lower() # FIX: Check excerpt too
 
-        # Only hard reject if keyword + serious action words in title
-        serious_actions = ["arrested", "raid", "probe", "investigation", "defaulter"]
-        is_serious = any(action in title for action in serious_actions)
+        # FIX: Expanded serious action words
+        serious_actions = [
+            "arrest", "raid", "probe", "investigat", "defaulter", 
+            "chargesheet", "scam", "search", "seizes"
+        ]
+        
+        is_serious = any(action in title or action in excerpt for action in serious_actions)
 
-        if any(h.lower() in kw for h in hard_reject_keywords) and is_serious:
+        if any(h in kw for h in hard_reject_keywords) and is_serious:
             return {
                 "decision": "REJECT",
-                "reason": f"Rejected due to active {flag['keyword']} investigation",
+                "reason": f"Rejected due to active severe risk indicator: {flag['keyword'].upper()}",
                 "loan_amount": None,
                 "interest_rate": None
             }
+            
+    # ... rest of the function remains the same
 
     if score < 40:
         return {

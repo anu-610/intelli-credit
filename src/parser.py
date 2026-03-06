@@ -6,7 +6,8 @@ import io
 from dotenv import load_dotenv
 import json
 import re
-
+import ast
+import operator
 load_dotenv()
 
 
@@ -62,15 +63,39 @@ def clean_llm_json(raw: str) -> str:
     raw = re.sub(r'/\*.*?\*/', '', raw, flags=re.DOTALL)
 
     # Evaluate math expressions like 193.97 * 10 or 136.86 + 0.02 + 7.10
-    def eval_math(match):
+    # Inside clean_llm_json(raw: str):
+    
+    def safe_eval(expr):
+        """Safely evaluate simple math expressions using AST."""
+        allowed_operators = {
+            ast.Add: operator.add, ast.Sub: operator.sub,
+            ast.Mult: operator.mul, ast.Div: operator.truediv,
+            ast.USub: operator.neg
+        }
+        def _eval(node):
+            if isinstance(node, ast.Constant): # Python 3.8+
+                return node.value
+            elif isinstance(node, ast.Num): # < Python 3.8
+                return node.n
+            elif isinstance(node, ast.BinOp):
+                return allowed_operators[type(node.op)](_eval(node.left), _eval(node.right))
+            elif isinstance(node, ast.UnaryOp):
+                return allowed_operators[type(node.op)](_eval(node.operand))
+            else:
+                raise ValueError("Unsupported math node")
+        return _eval(ast.parse(expr, mode='eval').body)
+
+    def eval_math_regex(match):
         try:
             expr = match.group(1).strip()
+            # Still validate characters
             if re.match(r'^[\d\s\+\-\*\/\.\(\)]+$', expr):
-                return f': {round(eval(expr), 3)}'
+                return f': {round(safe_eval(expr), 3)}'
         except:
             pass
         return match.group(0)
-    raw = re.sub(r':\s*([\d][\d\s\+\-\*\/\.]+[\d])', eval_math, raw)
+        
+    raw = re.sub(r':\s*([\d][\d\s\+\-\*\/\.]+[\d])', eval_math_regex, raw)
 
     # Remove commas in numbers: 1,418.91 → 1418.91
     raw = re.sub(r'(\d),(\d{3})', r'\1\2', raw)
@@ -157,20 +182,27 @@ def post_process_financials(data: dict) -> dict:
         "finance_costs", "ebitda", "long_term_borrowings",
         "short_term_borrowings", "total_debt", "total_assets", "net_worth"
     ]
+    
+    # 1. First, safely convert all extracted strings/numbers to floats
     for field in numeric_fields:
         data[field] = safe_float(data.get(field))
 
-    # Fix depreciation if unconverted
-    if (data.get("depreciation") and data.get("revenue") and
-            data["depreciation"] > data["revenue"]):
-        print(f"  ⚠️  Fixing depreciation: {data['depreciation']} looks unconverted")
-        if data.get("unit_detected") == "Millions":
-            data["depreciation"] = round(data["depreciation"] / 10, 3)
-        elif data.get("unit_detected") == "Lakhs":
-            data["depreciation"] = round(data["depreciation"] / 100, 3)
-        print(f"  ✅  Depreciation corrected to: {data['depreciation']}")
+    # 2. PERFORM RELIABLE UNIT CONVERSION IN PYTHON
+    unit = str(data.get("unit_detected", "")).lower()
+    conversion_factor = 1.0
+    
+    if "million" in unit:
+        conversion_factor = 10.0
+    elif "lakh" in unit:
+        conversion_factor = 100.0
+        
+    if conversion_factor != 1.0:
+        print(f"  🔄 Converting raw figures from {unit.title()} to Crores (dividing by {conversion_factor})...")
+        for field in numeric_fields:
+            if data.get(field) is not None:
+                data[field] = round(data[field] / conversion_factor, 3)
 
-    # Always recalculate EBITDA in Python
+    # 3. Always recalculate EBITDA in Python based on the converted numbers
     pbt = data.get("profit_before_tax")
     fin = data.get("finance_costs")
     dep = data.get("depreciation")
@@ -178,7 +210,7 @@ def post_process_financials(data: dict) -> dict:
         data["ebitda"] = round(pbt + fin + dep, 3)
         print(f"  ✅  EBITDA recalculated: {pbt} + {fin} + {dep} = {data['ebitda']}")
 
-    # Always recalculate total_debt in Python
+    # 4. Always recalculate total_debt in Python based on the converted numbers
     lt = data.get("long_term_borrowings")
     st = data.get("short_term_borrowings")
     if all(v is not None for v in [lt, st]):
@@ -226,16 +258,13 @@ Extract key financial figures from the text below.
 
 CRITICAL RULES:
 1. ALWAYS prefer STANDALONE financial statements over Consolidated.
-2. UNIT CONVERSION IS MANDATORY:
-   - Find exact unit string in headers. Quote it in evidence_unit_string.
-   - Lakhs: divide by 100. Millions: divide by 10. Crores: use as-is.
-   - EVERY single field must be converted. No exceptions.
-3. Revenue = Revenue from Operations ONLY. NOT Total Income.
-4. Return ONLY a single valid JSON object.
-5. No markdown, no backticks, no comments, no explanations outside JSON.
+2. DO NOT DO ANY MATH OR UNIT CONVERSION. Extract the EXACT raw numbers as they appear in the text.
+3. Detect the exact unit used in the document (Lakhs, Millions, or Crores) and output it in `unit_detected`.
+4. Revenue = Revenue from Operations ONLY. NOT Total Income.
+5. Return ONLY a single valid JSON object.
 6. All numeric values must be plain numbers. No expressions, no text.
 
-JSON structure (all numbers in Crores):
+JSON structure:
 {{
   "company_name": "string",
   "year": "string",
@@ -298,6 +327,7 @@ def extract_financials_with_groq(text: str) -> dict:
         return result
 
     # ── Attempt 2: Strict retry with smaller text ──
+# ── Attempt 2: Strict retry with smaller text ──
     print("  ⚠️  Parse failed — retrying with strict prompt...")
     strict_prompt = f"""Return ONLY a JSON object. No text before or after.
 No comments inside JSON. No markdown. Just pure JSON.
@@ -308,7 +338,7 @@ revenue, net_profit, profit_before_tax, depreciation, finance_costs,
 ebitda, long_term_borrowings, short_term_borrowings, total_debt,
 total_assets, net_worth
 
-All numbers already converted to Crores as plain numbers.
+DO NOT CONVERT UNITS. Extract exact raw numbers as they appear in text.
 
 TEXT: {combined[:4000]}"""
 

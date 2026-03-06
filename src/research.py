@@ -18,6 +18,39 @@ RED_FLAG_KEYWORDS = [
 ]
 
 
+import re # Add this import at the top
+
+def fetch_missing_financials(company_name: str, year: str, missing_fields: list) -> dict:
+    """Searches the web to find specific missing financial fields."""
+    query = f"{company_name} financial results {year} {' '.join(missing_fields)}"
+    results = search_web(query)
+    
+    if not results:
+        return {}
+        
+    combined = "\n".join([f"{r.get('title', '')}: {r.get('content', '')}" for r in results])
+    
+    prompt = f"""
+    Extract the following missing financial fields for {company_name} for {year}.
+    Fields to find: {', '.join(missing_fields)}.
+    Return ONLY a valid JSON object with the fields and their numeric values in Crores.
+    If a field is not found, do not include it.
+    
+    Search Context:
+    {combined[:4000]}
+    """
+    
+    try:
+        response = groq.chat.completions.create(
+            model="llama-3.1-8b-instant",
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_object"}
+        )
+        return json.loads(response.choices[0].message.content.strip())
+    except Exception as e:
+        print(f"  ❌ Failed to fetch missing financials: {e}")
+        return {}
+
 def build_search_queries(company_name: str, promoter_name: str = None) -> list:
     """
     Build targeted search queries for the company.
@@ -75,24 +108,27 @@ def scan_for_red_flags(results: list) -> list:
 
 
 def filter_relevant_results(results: list, company_name: str) -> list:
-    """
-    Remove results that don't actually mention the company.
-    Safely ignores common corporate suffixes.
-    """
-    # Remove common suffixes to prevent false positives
+    """Safely filters search results to ensure they mention the company."""
     suffixes = ["limited", "ltd", "corporation", "corp", "inc", "company"]
     clean_name = company_name.lower()
+    
+    # Safely remove suffixes using regex word boundaries
     for suffix in suffixes:
-        clean_name = clean_name.replace(f" {suffix}", "")
+        clean_name = re.sub(rf'\b{suffix}\b', '', clean_name).strip()
         
-    company_words = [w for w in clean_name.split() if len(w) > 2]
+    # Keep words > 1 char (preserves "HP", "BF")
+    company_words = [w for w in clean_name.split() if len(w) > 1]
+    
+    # Fallback if name was entirely stripped
+    if not company_words:
+        company_words = [company_name.lower().split()[0]]
+        
     relevant = []
-
     for result in results:
-        content = (result.get("title", "") + result.get("content", "")).lower()
+        content = (result.get("title", "") + " " + result.get("content", "")).lower()
         
-        # Check if the core company name words actually appear
-        if all(word in content for word in company_words): # Changed 'any' to 'all' for stricter matching
+        # Check if ANY of the core company words appear (better heuristic)
+        if any(word in content for word in company_words):
             relevant.append(result)
         else:
             print(f"  🗑️  Filtered out irrelevant result: {result.get('title','')[:60]}")

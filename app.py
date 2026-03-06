@@ -105,11 +105,16 @@ if uploaded_file:
             st.write(f"✅ Credit Score: **{scoring['final_score']}/100** — Grade: **{scoring['grade']}**")
             status.update(label="✅ Scoring Complete", state="complete")
 
+        
         # ── STEP 4: Generate CAM ──
         with st.status("📝 Step 4: Generating CAM Report...", expanded=True) as status:
             os.makedirs("output", exist_ok=True)
-            safe_name = company_name.replace(" ", "_")
+            
+            # Fix: Robust regex substitution for safe filenames
+            import re
+            safe_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', company_name.strip())
             output_path = f"output/CAM_{safe_name}.docx"
+            
             generate_cam(financials, scoring, research, qualitative, output_path)
             status.update(label="✅ CAM Report Generated", state="complete")
 
