@@ -1,0 +1,9 @@
+[theme]
+primaryColor = "#059669" # Premium Emerald Green
+backgroundColor = "#FAFAFA" # Clean Off-White
+secondaryBackgroundColor = "#F4F4F5" # Soft Zinc (Sidebar)
+textColor = "#18181B" # Deep Zinc (Almost black)
+font = "sans serif"
+
+[client]
+showErrorDetails = false
