@@ -1,0 +1,341 @@
+import fitz
+import os
+import pytesseract
+from PIL import Image
+import io
+from dotenv import load_dotenv
+import json
+import re
+
+load_dotenv()
+
+
+def extract_text_from_pdf(pdf_path: str) -> str:
+    doc = fitz.open(pdf_path)
+    full_text = ""
+    for page_num, page in enumerate(doc):
+        text = page.get_text()
+        if text.strip():
+            full_text += f"\n--- Page {page_num + 1} ---\n{text}"
+        else:
+            print(f"  Page {page_num + 1} is scanned, applying OCR...")
+            pix = page.get_pixmap(dpi=300)
+            img_bytes = pix.tobytes("png")
+            img = Image.open(io.BytesIO(img_bytes))
+            ocr_text = pytesseract.image_to_string(img)
+            full_text += f"\n--- Page {page_num + 1} (OCR) ---\n{ocr_text}"
+    doc.close()
+    return full_text
+
+
+def find_section_pages(text: str, keywords: list, top_n: int = 3) -> str:
+    pages = text.split("--- Page ")
+    scored_pages = []
+    for page in pages:
+        page_lower = page.lower()
+        score = sum(1 for kw in keywords if kw in page_lower)
+        if score >= 2:
+            scored_pages.append((score, page))
+    scored_pages.sort(reverse=True, key=lambda x: x[0])
+    return "\n".join(p for _, p in scored_pages[:top_n])
+
+
+def clean_llm_json(raw: str) -> str:
+    """Remove all common LLM JSON mistakes."""
+
+    # Remove everything before first {
+    start = raw.find('{')
+    if start == -1:
+        return raw
+    raw = raw[start:]
+
+    # Remove everything after last }
+    end = raw.rfind('}')
+    if end == -1:
+        return raw
+    raw = raw[:end + 1]
+
+    # Remove // inline comments
+    raw = re.sub(r'//[^\n"]*', '', raw)
+
+    # Remove /* block comments */
+    raw = re.sub(r'/\*.*?\*/', '', raw, flags=re.DOTALL)
+
+    # Evaluate math expressions like 193.97 * 10 or 136.86 + 0.02 + 7.10
+    def eval_math(match):
+        try:
+            expr = match.group(1).strip()
+            if re.match(r'^[\d\s\+\-\*\/\.\(\)]+$', expr):
+                return f': {round(eval(expr), 3)}'
+        except:
+            pass
+        return match.group(0)
+    raw = re.sub(r':\s*([\d][\d\s\+\-\*\/\.]+[\d])', eval_math, raw)
+
+    # Remove commas in numbers: 1,418.91 → 1418.91
+    raw = re.sub(r'(\d),(\d{3})', r'\1\2', raw)
+
+    # Remove trailing commas before } or ]
+    raw = re.sub(r',\s*([}\]])', r'\1', raw)
+
+    # Fix unquoted keys
+    raw = re.sub(r'(?<!["\w])(\b[a-zA-Z_][a-zA-Z0-9_]*\b)\s*:', r'"\1":', raw)
+
+    # Fix double-quoted keys
+    raw = re.sub(r'""([^"]+)""', r'"\1"', raw)
+
+    return raw.strip()
+
+
+def safe_parse_json(raw: str) -> dict:
+    """Multiple strategies to extract valid JSON from messy LLM output."""
+
+    # Strategy 1: Clean and parse entire response
+    cleaned = clean_llm_json(raw)
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        pass
+
+    # Strategy 2: Find all {...} blocks using stack, try largest first
+    def extract_json_blocks(text):
+        blocks = []
+        stack = []
+        start = None
+        for i, ch in enumerate(text):
+            if ch == '{':
+                if not stack:
+                    start = i
+                stack.append(ch)
+            elif ch == '}':
+                if stack:
+                    stack.pop()
+                    if not stack:
+                        blocks.append(text[start:i + 1])
+        return blocks
+
+    blocks = extract_json_blocks(raw)
+    blocks.sort(key=len, reverse=True)
+
+    for block in blocks:
+        cleaned_block = clean_llm_json(block)
+        try:
+            candidate = json.loads(cleaned_block)
+            if "company_name" in candidate:
+                # Prefer Standalone
+                if candidate.get("statement_type", "").lower() == "standalone":
+                    return candidate
+        except Exception:
+            continue
+
+    # Try any block with company_name
+    for block in blocks:
+        cleaned_block = clean_llm_json(block)
+        try:
+            candidate = json.loads(cleaned_block)
+            if "company_name" in candidate:
+                return candidate
+        except Exception:
+            continue
+
+    return None
+
+
+def post_process_financials(data: dict) -> dict:
+    """Fixes common LLM conversion errors. Recalculates derived fields in Python."""
+
+    def safe_float(val):
+        if val is None:
+            return None
+        try:
+            return float(str(val).replace(",", "").strip())
+        except:
+            return None
+
+    numeric_fields = [
+        "revenue", "net_profit", "profit_before_tax", "depreciation",
+        "finance_costs", "ebitda", "long_term_borrowings",
+        "short_term_borrowings", "total_debt", "total_assets", "net_worth"
+    ]
+    for field in numeric_fields:
+        data[field] = safe_float(data.get(field))
+
+    # Fix depreciation if unconverted
+    if (data.get("depreciation") and data.get("revenue") and
+            data["depreciation"] > data["revenue"]):
+        print(f"  ⚠️  Fixing depreciation: {data['depreciation']} looks unconverted")
+        if data.get("unit_detected") == "Millions":
+            data["depreciation"] = round(data["depreciation"] / 10, 3)
+        elif data.get("unit_detected") == "Lakhs":
+            data["depreciation"] = round(data["depreciation"] / 100, 3)
+        print(f"  ✅  Depreciation corrected to: {data['depreciation']}")
+
+    # Always recalculate EBITDA in Python
+    pbt = data.get("profit_before_tax")
+    fin = data.get("finance_costs")
+    dep = data.get("depreciation")
+    if all(v is not None for v in [pbt, fin, dep]):
+        data["ebitda"] = round(pbt + fin + dep, 3)
+        print(f"  ✅  EBITDA recalculated: {pbt} + {fin} + {dep} = {data['ebitda']}")
+
+    # Always recalculate total_debt in Python
+    lt = data.get("long_term_borrowings")
+    st = data.get("short_term_borrowings")
+    if all(v is not None for v in [lt, st]):
+        data["total_debt"] = round(lt + st, 3)
+        print(f"  ✅  Total Debt recalculated: {lt} + {st} = {data['total_debt']}")
+
+    return data
+
+
+def fill_missing_with_web(financials: dict) -> dict:
+    """When fields are missing, search web to fill gaps."""
+    critical_fields = ["revenue", "net_profit", "ebitda", "total_debt", "net_worth", "total_assets"]
+    missing = [f for f in critical_fields if financials.get(f) is None]
+
+    if not missing:
+        return financials
+
+    print(f"\n  ⚠️  Missing fields: {missing}")
+    print(f"  🌐 Searching web to fill gaps...")
+
+    company = financials.get("company_name", "")
+    year = financials.get("year", "")
+    if not company:
+        return financials
+
+    from src.research import fetch_missing_financials
+    web_data = fetch_missing_financials(company, year, missing)
+
+    filled_count = 0
+    for field in missing:
+        if web_data and web_data.get(field) is not None:
+            financials[field] = web_data[field]
+            print(f"  ✅ Filled {field}: {web_data[field]} (from web)")
+            filled_count += 1
+
+    if filled_count > 0:
+        financials = post_process_financials(financials)
+
+    return financials
+
+
+def build_extraction_prompt(combined: str) -> str:
+    return f"""You are an expert financial analyst reviewing a company's annual report.
+Extract key financial figures from the text below.
+
+CRITICAL RULES:
+1. ALWAYS prefer STANDALONE financial statements over Consolidated.
+2. UNIT CONVERSION IS MANDATORY:
+   - Find exact unit string in headers. Quote it in evidence_unit_string.
+   - Lakhs: divide by 100. Millions: divide by 10. Crores: use as-is.
+   - EVERY single field must be converted. No exceptions.
+3. Revenue = Revenue from Operations ONLY. NOT Total Income.
+4. Return ONLY a single valid JSON object.
+5. No markdown, no backticks, no comments, no explanations outside JSON.
+6. All numeric values must be plain numbers. No expressions, no text.
+
+JSON structure (all numbers in Crores):
+{{
+  "company_name": "string",
+  "year": "string",
+  "evidence_unit_string": "string",
+  "unit_detected": "Millions or Lakhs or Crores",
+  "statement_type": "Standalone or Consolidated",
+  "revenue": number,
+  "net_profit": number,
+  "profit_before_tax": number,
+  "depreciation": number,
+  "finance_costs": number,
+  "ebitda": number,
+  "long_term_borrowings": number,
+  "short_term_borrowings": number,
+  "total_debt": number,
+  "total_assets": number,
+  "net_worth": number
+}}
+
+TEXT:
+{combined[:12000]}"""
+
+
+def extract_financials_with_groq(text: str) -> dict:
+    from src.llm_client import smart_llm_call
+
+    pnl_keywords = [
+        "revenue from operations", "other income", "total income",
+        "profit before tax", "profit after tax", "depreciation",
+        "finance costs", "tax expense", "crore", "million", "lakh"
+    ]
+    bs_keywords = [
+        "equity and liabilities", "sources of funds",
+        "long-term borrowings", "short-term borrowings",
+        "total assets", "net worth", "shareholders fund",
+        "non-current assets", "current assets", "crore", "million", "lakh"
+    ]
+
+    print("  Finding P&L pages...")
+    pnl_text = find_section_pages(text, pnl_keywords, top_n=3)
+    print(f"  P&L text: {len(pnl_text)} characters")
+
+    print("  Finding Balance Sheet pages...")
+    bs_text = find_section_pages(text, bs_keywords, top_n=3)
+    print(f"  Balance Sheet text: {len(bs_text)} characters")
+
+    combined = f"=== PROFIT & LOSS ===\n{pnl_text}\n\n=== BALANCE SHEET ===\n{bs_text}"
+    print(f"  Total sending to LLM: {len(combined)} characters")
+
+    prompt = build_extraction_prompt(combined)
+
+    # ── Attempt 1: Normal call ──
+    raw, model_used = smart_llm_call(prompt)
+    print(f"  Model used: {model_used}")
+
+    result = safe_parse_json(raw)
+    if result:
+        result = post_process_financials(result)
+        result = fill_missing_with_web(result)
+        return result
+
+    # ── Attempt 2: Strict retry with smaller text ──
+    print("  ⚠️  Parse failed — retrying with strict prompt...")
+    strict_prompt = f"""Return ONLY a JSON object. No text before or after.
+No comments inside JSON. No markdown. Just pure JSON.
+
+Extract for STANDALONE statements only:
+company_name, year, evidence_unit_string, unit_detected, statement_type,
+revenue, net_profit, profit_before_tax, depreciation, finance_costs,
+ebitda, long_term_borrowings, short_term_borrowings, total_debt,
+total_assets, net_worth
+
+All numbers already converted to Crores as plain numbers.
+
+TEXT: {combined[:4000]}"""
+
+    raw2, model_used2 = smart_llm_call(strict_prompt)
+    print(f"  Retry model: {model_used2}")
+
+    result2 = safe_parse_json(raw2)
+    if result2:
+        result2 = post_process_financials(result2)
+        result2 = fill_missing_with_web(result2)
+        return result2
+
+    print("  ❌ Both attempts failed")
+    return {"error": "Could not parse response", "raw": raw[:300]}
+
+
+# ---- Quick Test ----
+if __name__ == "__main__":
+    test_path = "uploads/test.pdf"
+    if os.path.exists(test_path):
+        print("Step 1: Extracting text from PDF...")
+        text = extract_text_from_pdf(test_path)
+        print(f"Extracted {len(text)} characters\n")
+        print("Step 2: Extracting financials...")
+        financials = extract_financials_with_groq(text)
+        print("--- Extracted Financials ---")
+        for k, v in financials.items():
+            print(f"{k}: {v}")
+    else:
+        print("Place a PDF in uploads/test.pdf")

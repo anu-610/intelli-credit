@@ -1,0 +1,33 @@
+def score_red_flags(red_flags: list) -> tuple:
+    """
+    Penalize score based on red flags found.
+    Returns (penalty, reasons list)
+    """
+    penalty = 0
+    reasons = []
+
+    # Severity mapping
+    HIGH_SEVERITY = ["fraud", "ED raid", "CBI investigation", "wilful defaulter",
+                     "money laundering", "SFIO", "arrested"]
+    MEDIUM_SEVERITY = ["NCLT", "insolvency", "NPA", "bank fraud", "default"]
+    LOW_SEVERITY = ["penalty", "fine", "litigation", "court case"]
+
+    seen_keywords = set()  # Avoid double counting
+
+    for flag in red_flags:
+        kw = flag["keyword"].lower()
+        if kw in seen_keywords:
+            continue
+        seen_keywords.add(kw)
+
+        if any(h.lower() in kw for h in HIGH_SEVERITY):
+            penalty += 25
+            reasons.append(f"❌ HIGH RISK: {flag['keyword']} found — {flag['title'][:60]}")
+        elif any(m.lower() in kw for m in MEDIUM_SEVERITY):
+            penalty += 15
+            reasons.append(f"⚠️ MEDIUM RISK: {flag['keyword']} found — {flag['title'][:60]}")
+        else:
+            penalty += 5
+            reasons.append(f"ℹ️ LOW RISK: {flag['keyword']} found — {flag['title'][:60]}")
+
+    return penalty, reasons
