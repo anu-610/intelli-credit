@@ -182,24 +182,21 @@ def get_credit_grade(score: int) -> str:
     else: return "D"
 
 
-def get_recommendation(score: int, red_flags: list, financials: dict) -> dict:
+# UPDATE THIS FUNCTION
+def get_recommendation(score: int, red_flags: list, financials: dict, requested_loan: float = None) -> dict:
 
     hard_reject_keywords = [
         "wilful defaulter", "money laundering",
         "ed raid", "cbi investigation", "arrested", "sfio", "fraud"
     ]
 
+    # 1. Check for hard rejections based on red flags
     for flag in red_flags:
         kw = flag["keyword"].lower()
         title = flag.get("title", "").lower()
-        excerpt = flag.get("excerpt", "").lower() # FIX: Check excerpt too
+        excerpt = flag.get("excerpt", "").lower()
 
-        # FIX: Expanded serious action words
-        serious_actions = [
-            "arrest", "raid", "probe", "investigat", "defaulter", 
-            "chargesheet", "scam", "search", "seizes"
-        ]
-        
+        serious_actions = ["arrest", "raid", "probe", "investigat", "defaulter", "chargesheet", "scam", "search", "seizes"]
         is_serious = any(action in title or action in excerpt for action in serious_actions)
 
         if any(h in kw for h in hard_reject_keywords) and is_serious:
@@ -209,33 +206,45 @@ def get_recommendation(score: int, red_flags: list, financials: dict) -> dict:
                 "loan_amount": None,
                 "interest_rate": None
             }
-            
-    # ... rest of the function remains the same
 
+    # 2. Minimum Score Check
     if score < 40:
         return {
             "decision": "REJECT",
-            "reason": f"Score of {score}/100 below minimum threshold of 40",
+            "reason": f"Score of {score}/100 below minimum threshold of 40.",
             "loan_amount": None,
             "interest_rate": None
         }
 
-
-    # Calculate loan amount
+    # 3. Calculate internal loan eligibility limit (Based on Cash Flow / Assets)
     ebitda    = safe_float(financials.get("ebitda")) or 0
     net_worth = safe_float(financials.get("net_worth")) or 0
-    loan_amount = round(min(ebitda * 3, net_worth * 0.6), 2)
+    
+    # Internal Logic: We can lend up to 3x EBITDA or 60% of Net Worth
+    calculated_limit = round(min(ebitda * 3, net_worth * 0.6), 2)
+    
+    # 4. Cap the approved amount at what the user actually requested
+    if requested_loan is not None and requested_loan > 0:
+        loan_amount = min(calculated_limit, requested_loan)
+    else:
+        loan_amount = calculated_limit
 
+    # 5. Pricing (Interest Rate) based on Risk Score
     if score >= 75: rate = 9.5
     elif score >= 60: rate = 11.0
     else: rate = 13.5
 
     decision = "APPROVE" if score >= 55 else "CONDITIONAL"
     
-    # DYNAMIC REASON FIX
-    base_reason = f"Score {score}/100, Grade {get_credit_grade(score)}."
+    # Generate transparent reasoning
+    base_reason = f"Score {score}/100, Grade {get_credit_grade(score)}. "
+    if calculated_limit < (requested_loan or 0):
+        base_reason += f"Requested ₹{requested_loan}Cr, but scaled down to ₹{loan_amount}Cr based on cash flow/asset capacity. "
+    else:
+        base_reason += f"Requested loan amount of ₹{loan_amount}Cr is well within company's eligibility capacity. "
+
     if red_flags:
-        base_reason += " Note: Regulatory/Legal flags found — monitor closely."
+        base_reason += "Regulatory/Legal flags found — monitor closely."
         
     return {
         "decision": decision,
@@ -244,23 +253,22 @@ def get_recommendation(score: int, red_flags: list, financials: dict) -> dict:
         "interest_rate": rate
     }
 
-def run_scoring_engine(financials: dict, red_flags: list, qualitative: dict = {}) -> dict:
-    """Main scoring function — combines all three components."""
+# UPDATE THIS FUNCTION SIGNATURE AND CALL
+def run_scoring_engine(financials: dict, red_flags: list, qualitative: dict = {}, requested_loan: float = None) -> dict:
+    """Main scoring function — combines all components and user requirements."""
 
     print("\n📊 Running Scoring Engine...")
 
-    # Step 1: Financial ratios
     ratios = calculate_financial_ratios(financials)
-
-    # Step 2: Score each component
     fin_score, fin_reasons = score_financials(financials, ratios)
     flag_penalty, flag_reasons = score_red_flags(red_flags)
     qual_adjustment, qual_reasons = score_qualitative(qualitative)
 
-    # Step 3: Final score
     final_score = min(max(fin_score - flag_penalty + qual_adjustment, 0), 100)
     grade = get_credit_grade(final_score)
-    recommendation = get_recommendation(final_score, red_flags, financials)
+    
+    # Pass requested_loan to the recommendation engine
+    recommendation = get_recommendation(final_score, red_flags, financials, requested_loan)
 
     return {
         "final_score": final_score,
