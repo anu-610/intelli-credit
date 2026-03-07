@@ -210,12 +210,23 @@ def post_process_financials(data: dict) -> dict:
         data["ebitda"] = round(pbt + fin + dep, 3)
         print(f"  ✅  EBITDA recalculated: {pbt} + {fin} + {dep} = {data['ebitda']}")
 
-    # 4. Always recalculate total_debt in Python based on the converted numbers
+    # 4. Recalculate total_debt — handle partial data gracefully
     lt = data.get("long_term_borrowings")
     st = data.get("short_term_borrowings")
-    if all(v is not None for v in [lt, st]):
+    existing_total_debt = data.get("total_debt")
+
+    if lt is not None and st is not None:
+        # Both available — recalculate for accuracy
         data["total_debt"] = round(lt + st, 3)
         print(f"  ✅  Total Debt recalculated: {lt} + {st} = {data['total_debt']}")
+    elif existing_total_debt is not None:
+        # total_debt already provided (e.g. from web) — keep it
+        print(f"  ✅  Total Debt preserved from source: {existing_total_debt}")
+    elif lt is not None or st is not None:
+        # Only one of LT/ST available — use what we have as a floor estimate
+        partial = (lt or 0) + (st or 0)
+        data["total_debt"] = round(partial, 3)
+        print(f"  ⚠️  Total Debt estimated from partial data: {partial}")
 
     return data
 
@@ -250,6 +261,119 @@ def fill_missing_with_web(financials: dict) -> dict:
         financials = post_process_financials(financials)
 
     return financials
+
+
+def fetch_financials_from_web(company_name: str, year: str = None) -> dict:
+    """
+    Fetch ALL financial data for a company purely from web searches.
+    Used when no PDF is uploaded — the online-only path.
+    """
+    from src.research import search_web
+    from src.llm_client import smart_llm_call
+
+    if not year:
+        year = "latest annual"
+
+    print(f"\n🌐 Fetching financials from web for: {company_name} ({year})")
+    print("=" * 50)
+
+    # ── Run multiple targeted searches ──
+    search_queries = [
+        f"{company_name} annual results {year} revenue net profit EBITDA crores standalone",
+        f"{company_name} balance sheet {year} total assets net worth shareholders equity crores",
+        f"{company_name} {year} long term borrowings short term borrowings total debt crores",
+        f"{company_name} {year} profit before tax depreciation finance costs crores standalone",
+        f"{company_name} financial highlights {year} key financial ratios",
+        f"site:screener.in OR site:trendlyne.com OR site:moneycontrol.com {company_name} financials",
+    ]
+
+    all_content = ""
+    for query in search_queries:
+        print(f"  🔍 Searching: {query[:70]}...")
+        results = search_web(query, max_results=5, search_depth="advanced")
+        for r in results:
+            all_content += f"\nSource: {r.get('title', '')}\n{r.get('content', '')}\n---\n"
+
+    if not all_content.strip():
+        print("  ❌ No web results found")
+        return {"error": "No financial data found online", "company_name": company_name}
+
+    print(f"  📄 Collected {len(all_content)} characters from web searches")
+
+    # ── Ask LLM to extract structured financials ──
+    prompt = f"""You are an expert Indian financial analyst. Based on the web search results below,
+extract key financial figures for {company_name} for {year}.
+
+CRITICAL RULES:
+1. ALWAYS prefer STANDALONE financial statements over Consolidated.
+2. All numeric values MUST be in Indian Rupees CRORES (₹ Cr). Convert if needed.
+3. Revenue = Revenue from Operations ONLY, NOT Total Income.
+4. Return ONLY a single valid JSON object. No text before or after.
+5. If a field cannot be found, set it to null.
+
+JSON structure:
+{{
+  "company_name": "{company_name}",
+  "year": "string (e.g. 2024-25)",
+  "unit_detected": "Crores",
+  "statement_type": "Standalone",
+  "revenue": number or null,
+  "net_profit": number or null,
+  "profit_before_tax": number or null,
+  "depreciation": number or null,
+  "finance_costs": number or null,
+  "ebitda": number or null,
+  "long_term_borrowings": number or null,
+  "short_term_borrowings": number or null,
+  "total_debt": number or null,
+  "total_assets": number or null,
+  "net_worth": number or null
+}}
+
+WEB SEARCH RESULTS:
+{all_content[:10000]}"""
+
+    raw, model_used = smart_llm_call(prompt)
+    print(f"  🤖 Model used: {model_used}")
+
+    result = safe_parse_json(raw)
+    if result:
+        # Ensure company_name is set
+        result["company_name"] = result.get("company_name") or company_name
+        result["data_source"] = "web"
+        result = post_process_financials(result)
+        result = fill_missing_with_web(result)
+        print(f"  ✅ Web financials extracted successfully")
+        return result
+
+    # ── Retry with strict prompt ──
+    print("  ⚠️  Parse failed — retrying with strict prompt...")
+    strict_prompt = f"""Return ONLY a JSON object. No text before or after. No markdown.
+Extract financial data for {company_name} ({year}).
+All values in Crores. Set unknown fields to null.
+
+Fields: company_name, year, unit_detected, statement_type,
+revenue, net_profit, profit_before_tax, depreciation, finance_costs,
+ebitda, long_term_borrowings, short_term_borrowings, total_debt,
+total_assets, net_worth
+
+WEB DATA:
+{all_content[:5000]}"""
+
+    raw2, model_used2 = smart_llm_call(strict_prompt)
+    print(f"  🤖 Retry model: {model_used2}")
+
+    result2 = safe_parse_json(raw2)
+    if result2:
+        result2["company_name"] = result2.get("company_name") or company_name
+        result2["data_source"] = "web"
+        result2 = post_process_financials(result2)
+        result2 = fill_missing_with_web(result2)
+        print(f"  ✅ Web financials extracted on retry")
+        return result2
+
+    print("  ❌ Failed to extract financials from web")
+    return {"error": "Could not extract financials from web", "company_name": company_name}
 
 
 def build_extraction_prompt(combined: str) -> str:

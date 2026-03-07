@@ -216,12 +216,27 @@ def get_recommendation(score: int, red_flags: list, financials: dict, requested_
             "interest_rate": None
         }
 
-    # 3. Calculate internal loan eligibility limit (Based on Cash Flow / Assets)
-    ebitda    = safe_float(financials.get("ebitda")) or 0
-    net_worth = safe_float(financials.get("net_worth")) or 0
+    # 3. Calculate internal loan eligibility limit
+    ebitda      = safe_float(financials.get("ebitda")) or 0
+    net_worth   = safe_float(financials.get("net_worth")) or 0
+    total_debt  = safe_float(financials.get("total_debt")) or 0
+    total_assets = safe_float(financials.get("total_assets")) or 0
     
-    # Internal Logic: We can lend up to 3x EBITDA or 60% of Net Worth
-    calculated_limit = round(min(ebitda * 3, net_worth * 0.6), 2)
+    # Method 1: Cash-flow based — up to 3x EBITDA minus existing debt
+    cashflow_limit = max(ebitda * 3 - total_debt, 0)
+    
+    # Method 2: Net worth based — additional debt should keep leverage under 2x
+    # Max total debt = 2 × net_worth; available room = max_debt - existing_debt
+    nw_limit = max(net_worth * 2 - total_debt, 0) if net_worth > 0 else 0
+    
+    # Method 3: Asset-based — total borrowings shouldn't exceed 60% of total assets
+    asset_limit = max(total_assets * 0.6 - total_debt, 0) if total_assets > 0 else 0
+    
+    # Take the most conservative of the three methods
+    limits = [l for l in [cashflow_limit, nw_limit, asset_limit] if l > 0]
+    calculated_limit = round(min(limits), 2) if limits else 0
+    
+    print(f"  💰 Loan eligibility: cashflow={cashflow_limit:.2f}, nw={nw_limit:.2f}, asset={asset_limit:.2f} → limit={calculated_limit:.2f}")
     
     # 4. Cap the approved amount at what the user actually requested
     if requested_loan is not None and requested_loan > 0:
